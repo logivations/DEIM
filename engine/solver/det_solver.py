@@ -231,10 +231,8 @@ class DetSolver(BaseSolver):
                         for name in filenames:
                             torch.save(coco_evaluator.coco_eval["bbox"].eval, Path("/result/eval") / name)
 
-            # Save last.pth at the end of the epoch, after validation, so the saved
-            # best_stat matches best_stg1.pth. Stage 1 only: in stage 2 the loop reloads
-            # best_stg1.pth (which overwrites last_epoch) and changes ema.decay, so a
-            # stage-2 crash resumes from the end of stage 1 and replays stage 2.
+            # Stage 1 only: stage 2 reloads best_stg1.pth (overwrites last_epoch),
+            # so a stage-2 crash resumes from the end of stage 1 and replays stage 2
             if self.output_dir and epoch < self.train_dataloader.collate_fn.stop_epoch:
                 state = self.state_dict()
                 state['best_stat'] = best_stat
