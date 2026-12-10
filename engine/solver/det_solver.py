@@ -42,8 +42,17 @@ class DetSolver(BaseSolver):
 
         top1 = 0
         best_stat = {'epoch': -1, }
-        # evaluate again before resume training
-        if self.last_epoch > 0:
+        best_test_stats = None
+        resume_meta = self._load_resume_meta()
+        if resume_meta is not None:
+            # Resume: restore the real best so far instead of re-evaluating last.pth
+            best_stat = resume_meta['best_stat']
+            top1 = resume_meta['top1']
+            best_test_stats = resume_meta['best_test_stats']
+            print(f'Restored best_stat from checkpoint: {best_stat}, top1: {top1}')
+            self._cleanup_after_crash(best_test_stats)
+        # evaluate again before resume training (old checkpoints without best_stat)
+        elif self.last_epoch > 0:
             module = self.ema.module if self.ema else self.model
             test_stats, coco_evaluator = evaluate(
                 module,
@@ -59,6 +68,8 @@ class DetSolver(BaseSolver):
                 top1 = test_stats[k][0]
 
         best_stat_print = best_stat.copy()
+        if resume_meta is not None:
+            best_stat_print = resume_meta['best_stat_print']
         start_time = time.time()
         start_epoch = self.last_epoch + 1
 
@@ -134,14 +145,6 @@ class DetSolver(BaseSolver):
 
             self.last_epoch += 1
 
-            if self.output_dir and epoch < self.train_dataloader.collate_fn.stop_epoch:
-                checkpoint_paths = [self.output_dir / 'last.pth']
-                # extra checkpoint before LR drop and every 100 epochs
-                if (epoch + 1) % args.checkpoint_freq == 0:
-                    checkpoint_paths.append(self.output_dir / f'checkpoint{epoch:04}.pth')
-                for checkpoint_path in checkpoint_paths:
-                    dist_utils.save_on_master(self.state_dict(), checkpoint_path)
-
             module = self.ema.module if self.ema else self.model
             test_stats, coco_evaluator = evaluate(
                 module,
@@ -183,6 +186,7 @@ class DetSolver(BaseSolver):
                         # Save metrics for ls
                         with open(self.output_dir / 'metrics.json', 'w') as f:
                             json.dump(test_stats, f)
+                        best_test_stats = test_stats
                         if epoch >= self.train_dataloader.collate_fn.stop_epoch:
                             dist_utils.save_on_master(self.state_dict(), self.output_dir / 'best_stg2.pth')
                         else:
@@ -227,10 +231,60 @@ class DetSolver(BaseSolver):
                         for name in filenames:
                             torch.save(coco_evaluator.coco_eval["bbox"].eval, Path("/result/eval") / name)
 
+            # Save last.pth at the end of the epoch, after validation, so the saved
+            # best_stat matches best_stg1.pth. Stage 1 only: in stage 2 the loop reloads
+            # best_stg1.pth (which overwrites last_epoch) and changes ema.decay, so a
+            # stage-2 crash resumes from the end of stage 1 and replays stage 2.
+            if self.output_dir and epoch < self.train_dataloader.collate_fn.stop_epoch:
+                state = self.state_dict()
+                state['best_stat'] = best_stat
+                state['top1'] = top1
+                state['best_stat_print'] = best_stat_print
+                state['best_test_stats'] = best_test_stats
+                checkpoint_paths = [self.output_dir / 'last.pth']
+                # extra checkpoint before LR drop and every 100 epochs
+                if (epoch + 1) % args.checkpoint_freq == 0:
+                    checkpoint_paths.append(self.output_dir / f'checkpoint{epoch:04}.pth')
+                for checkpoint_path in checkpoint_paths:
+                    dist_utils.save_on_master(state, checkpoint_path)
+
         total_time = time.time() - start_time
         total_time_str = str(datetime.timedelta(seconds=int(total_time)))
         print('Training time {}'.format(total_time_str))
 
+
+    def _load_resume_meta(self):
+        """best_stat/top1 saved in the resume checkpoint, None for old checkpoints."""
+        if not self.cfg.resume:
+            return None
+        state = torch.load(self.cfg.resume, map_location='cpu')
+        if 'best_stat' not in state:
+            return None
+        return {k: state[k] for k in ('best_stat', 'top1', 'best_stat_print', 'best_test_stats')}
+
+    def _cleanup_after_crash(self, best_test_stats):
+        """last.pth is always from stage 1, so stage 2 is replayed from scratch:
+        drop best_stg2.pth of the crashed run, restore metrics.json of the best stage-1 epoch
+        and drop log.txt lines of epochs that will be trained again."""
+        if not self.output_dir or not dist_utils.is_main_process():
+            return
+        stale = self.output_dir / 'best_stg2.pth'
+        if stale.exists():
+            print(f'Remove {stale} from the crashed run, stage 2 will be replayed')
+            stale.unlink()
+        if best_test_stats is not None:
+            with open(self.output_dir / 'metrics.json', 'w') as f:
+                json.dump(best_test_stats, f)
+        log_file = Path("/result/log.txt")
+        if log_file.exists():
+            kept = []
+            for line in log_file.read_text().splitlines():
+                try:
+                    if json.loads(line)['epoch'] <= self.last_epoch:
+                        kept.append(line + '\n')
+                except (ValueError, KeyError):
+                    pass  # line cut by the crash
+            log_file.write_text(''.join(kept))
 
     def val(self, ):
         self.eval()
