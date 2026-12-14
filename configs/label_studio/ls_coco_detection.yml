@@ -5,12 +5,12 @@ task: detection
 # defaults to 0 (= not annotated), which suppressed FP loss for pallet classes on every image.
 # ignore_tags:
 #   # classes present here will be ignored in loss if pallets_annotated == False
-#   pallets_annotated: ['pallet', 'pallet_bulk', 'pallet_off_ground', 'pallet_on_forks']
+#   pallets_annotated: ['pallet', 'pallet_bulk', 'pallet_double_half', 'pallet_off_ground', 'pallet_on_forks']
 #   # vehicles_annotated: ['amr', 'forklift', ...]  # ussage
 
 # suppress_classes:
-#   # in pallet_bulk area we suppress ['pallet', 'pallet_off_ground']
-#   pallet_bulk: ['pallet', 'pallet_off_ground']
+#   # in pallet_bulk area we suppress ['pallet', 'pallet_double_half', 'pallet_off_ground']
+#   pallet_bulk: ['pallet', 'pallet_double_half', 'pallet_off_ground']
 
 evaluator:
   type: CocoEvaluator
