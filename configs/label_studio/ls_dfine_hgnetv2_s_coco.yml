@@ -8,6 +8,13 @@ __include__: [
 
 output_dir: /result/
 
+# Start from the official D-FINE-S weights pretrained on Objects365 instead of only an
+# ImageNet backbone. Objects365 weights are not cleared for commercial use: internal test only.
+tuning: https://github.com/Peterande/storage/releases/download/dfinev1.0/dfine_s_obj365.pth
+# our class name -> row of the pretrained class head (Objects365 id + 1), other classes start fresh
+pretrain_class_map:
+  person: 1
+
 
 DEIM:
   backbone: HGNetv2

@@ -60,7 +60,8 @@ class BaseSolver(object):
         self.model = cfg.model
 
         # NOTE: Must load_tuning_state before EMA instance building
-        if self.cfg.tuning:
+        # A resumed run gets its weights from the resume checkpoint
+        if self.cfg.tuning and not self.cfg.resume:
             print(f'Tuning checkpoint from {self.cfg.tuning}')
             self.load_tuning_state(self.cfg.tuning)
 
@@ -181,7 +182,7 @@ class BaseSolver(object):
     def load_tuning_state(self, path: str):
         """Load model for tuning and adjust mismatched head parameters"""
         if path.startswith('http'):
-            state = torch.hub.load_state_dict_from_url(path, map_location='cpu')
+            state = torch.hub.load_state_dict_from_url(path, map_location='cpu', weights_only=True)
         else:
             state = torch.load(path, map_location='cpu')
 
@@ -194,6 +195,9 @@ class BaseSolver(object):
             pretrain_state_dict = state['model']
 
         # Adjust head parameters between datasets
+        class_map = self.cfg.yaml_cfg.get('pretrain_class_map')
+        if class_map:
+            self._copy_class_rows(module.state_dict(), pretrain_state_dict, class_map)
         try:
             adjusted_state_dict = self._adjust_head_parameters(module.state_dict(), pretrain_state_dict)
             stat, infos = self._matched_state(module.state_dict(), adjusted_state_dict)
@@ -202,6 +206,23 @@ class BaseSolver(object):
 
         module.load_state_dict(stat, strict=False)
         print(f'Load model.state_dict, {infos}')
+
+    def _copy_class_rows(self, cur_state_dict, pretrain_state_dict, class_map):
+        """Replace the pretrained class heads by our own ones, with the rows of the mapped classes copied over."""
+        class_ids = self.cfg.yaml_cfg['class_ids']
+        rows = {class_ids[name]: row for name, row in class_map.items() if name in class_ids}
+        for k, cur in cur_state_dict.items():
+            if 'score_head' not in k or k not in pretrain_state_dict:
+                continue
+            pretrained = pretrain_state_dict[k]
+            # A head of our own size comes from our own checkpoint: keep it
+            if pretrained.shape == cur.shape or pretrained.shape[1:] != cur.shape[1:]:
+                continue
+            head = cur.clone()
+            for class_id, row in rows.items():
+                head[class_id] = pretrained[row]
+            pretrain_state_dict[k] = head
+        print(f'Class rows copied from the pretrained head: {rows}')
 
     @staticmethod
     def _matched_state(state: Dict[str, torch.Tensor], params: Dict[str, torch.Tensor]):

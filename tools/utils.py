@@ -29,6 +29,7 @@ def apply_ls_params(args: argparse.Namespace, cfg: YAMLConfig, stg1_epochs_perc:
         with open(cfg.yaml_cfg['train_dataloader']['dataset']['ann_file'], "r") as f:
             coco_ann = json.load(f)
         num_classes = len(coco_ann['categories'])
+        cfg.yaml_cfg['class_ids'] = {cat['name']: cat['id'] for cat in coco_ann['categories']}
     cfg.yaml_cfg['num_classes'] = num_classes
     return cfg
 
