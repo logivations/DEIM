@@ -9,8 +9,13 @@ from typing import Tuple
 def apply_ls_params(args: argparse.Namespace, cfg: YAMLConfig, stg1_epochs_perc: float = 1 / 6):
     # Set epochs
     cfg.epoches = args.train_epochs
-    cfg.yaml_cfg['train_dataloader']['dataset']['transforms']['policy']['epoch'] = int((1 - stg1_epochs_perc) * cfg.epoches)
-    cfg.yaml_cfg['train_dataloader']['collate_fn']['stop_epoch'] = int((1 - stg1_epochs_perc) * cfg.epoches)
+    aug_stop_epoch = int((1 - stg1_epochs_perc) * cfg.epoches)
+    cfg.yaml_cfg['train_dataloader']['dataset']['transforms']['policy']['epoch'] = aug_stop_epoch
+    cfg.yaml_cfg['train_dataloader']['collate_fn']['stop_epoch'] = aug_stop_epoch
+
+    # LR: flat for the first half, cosine decay until the augmentations stop, then constant at lr * lr_gamma
+    cfg.flat_epoch = cfg.epoches // 2
+    cfg.no_aug_epoch = cfg.epoches - aug_stop_epoch
 
     # Set resolution
     cfg.yaml_cfg['eval_spatial_size'] = args.training_res
@@ -29,6 +34,7 @@ def apply_ls_params(args: argparse.Namespace, cfg: YAMLConfig, stg1_epochs_perc:
         with open(cfg.yaml_cfg['train_dataloader']['dataset']['ann_file'], "r") as f:
             coco_ann = json.load(f)
         num_classes = len(coco_ann['categories'])
+        cfg.yaml_cfg['class_ids'] = {cat['name']: cat['id'] for cat in coco_ann['categories']}
     cfg.yaml_cfg['num_classes'] = num_classes
     return cfg
 

@@ -41,7 +41,7 @@ def main(cmd_args: argparse.Namespace, ) -> None:
 
     cfg = YAMLConfig(cmd_args.config, **update_dict)
 
-    if cmd_args.resume or cmd_args.tuning:
+    if cmd_args.resume or cfg.tuning:
         if 'HGNetv2' in cfg.yaml_cfg:
             cfg.yaml_cfg['HGNetv2']['pretrained'] = False
 

@@ -14,11 +14,10 @@ DEIM:
   decoder: DFINETransformer
 
 # Add, default for step lr scheduler 
+# flat_epoch and no_aug_epoch are derived from the epoch count in tools/utils.py:apply_ls_params
 lrsheduler: flatcosine
-lr_gamma: 1
+lr_gamma: 0.5
 warmup_iter: 500
-flat_epoch: 4000000
-no_aug_epoch: 0
 
 HGNetv2:
   pretrained: True
