@@ -13,6 +13,7 @@ suppress_classes:
 evaluator:
   type: CocoEvaluator
   iou_types: ['bbox', ]
+  num_workers: 4  # score the batches in parallel to the validation loop
 
 num_classes: 0
 remap_mscoco_category: False
@@ -52,3 +53,4 @@ val_dataloader:
   drop_last: False
   collate_fn:
     type: BatchImageCollateFunction
+    pack_targets: true

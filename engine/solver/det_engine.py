@@ -119,6 +119,32 @@ class ProfilingMetrics:
         print("=" * 70 + "\n")
 
 
+def images_to_device(samples, device):
+    """uint8 batches from the loader are scaled to [0, 1] on the device."""
+    samples = samples.to(device, non_blocking=True)
+    if samples.dtype == torch.uint8:
+        samples = samples.float().div_(255)
+    return samples
+
+
+class LossReadback:
+    """Copies the loss values of one step to the CPU without waiting for the GPU."""
+
+    def __init__(self, loss_dict, global_step):
+        self.names = list(loss_dict)
+        self.global_step = global_step
+        self.values = torch.stack(list(loss_dict.values())).detach().to('cpu', non_blocking=True)
+        self.done = None
+        if torch.cuda.is_available():
+            self.done = torch.cuda.Event()
+            self.done.record()
+
+    def get(self):
+        if self.done is not None:
+            self.done.synchronize()
+        return dict(zip(self.names, self.values.tolist()))
+
+
 def train_one_epoch(self_lr_scheduler, lr_scheduler, model: torch.nn.Module, criterion: torch.nn.Module,
                     data_loader: Iterable, optimizer: torch.optim.Optimizer,
                     device: torch.device, epoch: int, max_norm: float = 0, **kwargs):
@@ -152,6 +178,21 @@ def train_one_epoch(self_lr_scheduler, lr_scheduler, model: torch.nn.Module, cri
     cur_iters = epoch * len(data_loader)
     suppress_source_ids = set(getattr(criterion, 'suppress_classes', None) or {})
 
+    pending_losses = None
+
+    def log_losses(readback):
+        losses = readback.get()
+        loss_value = sum(losses.values())
+        if not math.isfinite(loss_value):
+            print("Loss is {}, stopping training".format(loss_value))
+            print(losses)
+            sys.exit(1)
+        metric_logger.update(loss=loss_value, **losses)
+        if writer and dist_utils.is_main_process() and readback.global_step % 10 == 0:
+            writer.add_scalar('Loss/total', loss_value, readback.global_step)
+            for k, v in losses.items():
+                writer.add_scalar(f'Loss/{k}', v, readback.global_step)
+
     # Structured profiling metrics
     profiling = ProfilingMetrics()
     t_load_start = _t()
@@ -163,9 +204,7 @@ def train_one_epoch(self_lr_scheduler, lr_scheduler, model: torch.nn.Module, cri
 
         # Time data transfer to GPU + GPU transforms + interpolate
         t_transfer_start = _t()
-        samples = samples.to(device, non_blocking=True)
-        if samples.dtype == torch.uint8:
-            samples = samples.float().div_(255)
+        samples = images_to_device(samples, device)
         targets = split_and_move_targets(targets, suppress_source_ids, device)
 
         # Apply GPU transforms (if enabled)
@@ -259,24 +298,16 @@ def train_one_epoch(self_lr_scheduler, lr_scheduler, model: torch.nn.Module, cri
                 lr_warmup_scheduler.step()
 
         loss_dict_reduced = dist_utils.reduce_dict(loss_dict)
-        # one GPU->CPU copy instead of one .item() per loss term
-        loss_dict_reduced = dict(zip(loss_dict_reduced, torch.stack(list(loss_dict_reduced.values())).tolist()))
-        loss_value = sum(loss_dict_reduced.values())
-
-        if not math.isfinite(loss_value):
-            print("Loss is {}, stopping training".format(loss_value))
-            print(loss_dict_reduced)
-            sys.exit(1)
-
-        metric_logger.update(loss=loss_value, **loss_dict_reduced)
+        # The losses are read one step later: waiting for them here would leave the GPU idle
+        # until the CPU has prepared the next step
+        previous, pending_losses = pending_losses, LossReadback(loss_dict_reduced, global_step)
+        if previous is not None:
+            log_losses(previous)
         metric_logger.update(lr=optimizer.param_groups[0]["lr"])
 
         if writer and dist_utils.is_main_process() and global_step % 10 == 0:
-            writer.add_scalar('Loss/total', loss_value, global_step)
             for j, pg in enumerate(optimizer.param_groups):
                 writer.add_scalar(f'Lr/pg_{j}', pg['lr'], global_step)
-            for k, v in loss_dict_reduced.items():
-                writer.add_scalar(f'Loss/{k}', v, global_step)
 
         t_other = _t() - t_other_start
         profiling.other += t_other * sampled
@@ -285,6 +316,9 @@ def train_one_epoch(self_lr_scheduler, lr_scheduler, model: torch.nn.Module, cri
         # Reset timer for next batch data loading
         sampled = not profile_sync or (i + 1) % PROFILE_EVERY == 10
         t_load_start = _t()
+
+    if pending_losses is not None:
+        log_losses(pending_losses)
 
     # Gather stats from all processes
     metric_logger.synchronize_between_processes()
@@ -320,12 +354,12 @@ def evaluate(model: torch.nn.Module, criterion: torch.nn.Module, postprocessor, 
     # coco_evaluator.coco_eval[iou_types[0]].params.iouThrs = [0, 0.1, 0.5, 0.75]
 
     for samples, targets in metric_logger.log_every(data_loader, 10, header):
-        samples = samples.to(device)
-        targets = [{k: v.to(device) for k, v in t.items()} for t in targets]
-
+        samples = images_to_device(samples, device)
         outputs = model(samples)
 
-        orig_target_sizes = torch.stack([t["orig_size"] for t in targets], dim=0)
+        # The boxes come from the annotation file: only the ids and sizes of the images are needed
+        image_ids = [int(t['image_id']) for t in targets]
+        orig_target_sizes = torch.stack([t["orig_size"] for t in targets], dim=0).to(device, non_blocking=True)
 
         results = postprocessor(outputs, orig_target_sizes)
 
@@ -333,7 +367,7 @@ def evaluate(model: torch.nn.Module, criterion: torch.nn.Module, postprocessor, 
         #     target_sizes = torch.stack([t["size"] for t in targets], dim=0)
         #     results = postprocessor['segm'](results, outputs, orig_target_sizes, target_sizes)
 
-        res = {target['image_id'].item(): output for target, output in zip(targets, results)}
+        res = dict(zip(image_ids, results))
         if coco_evaluator is not None:
             coco_evaluator.update(res)
 

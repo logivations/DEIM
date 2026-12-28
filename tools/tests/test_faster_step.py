@@ -3,6 +3,7 @@
 Run in the training image, from the repository root:
     python3 tools/tests/test_faster_step.py
 """
+import copy
 import os
 import sys
 from unittest import mock
@@ -19,6 +20,7 @@ from engine.deim.deim_criterion import DEIMCriterion
 from engine.deim.denoising import get_contrastive_denoising_training_group
 from engine.deim.matcher import HungarianMatcher
 from engine.deim.utils import PackedTargets, filter_suppress_source_targets, split_and_move_targets
+from engine.solver._solver import BaseSolver
 
 
 def make_sample(seed, size=(1296, 972)):
@@ -149,7 +151,38 @@ def test_batched_losses():
     print('batched losses: values and gradients equal to the per-layer code')
 
 
+def test_resume_optimizer():
+    """Checkpoints from before and after `fused: True` must continue under GradScaler."""
+    if not torch.cuda.is_available():
+        return print('resume: skipped, needs a GPU')
+
+    def make_solver(fused, state=None):
+        torch.manual_seed(0)
+        solver = BaseSolver(None)
+        solver.model = torch.nn.Linear(4, 2).cuda()
+        solver.optimizer = torch.optim.AdamW(solver.model.parameters(), lr=1e-2, fused=fused)
+        if state is not None:
+            solver.load_state_dict(state)
+        scaler = torch.amp.GradScaler()
+        for i in range(3):
+            scaler.scale(solver.model(torch.full((3, 4), i + 1., device='cuda')).square().sum()).backward()
+            scaler.step(solver.optimizer)
+            scaler.update()
+            solver.optimizer.zero_grad()
+        return solver
+
+    for saved in (None, True):
+        first = make_solver(saved)
+        weights = []
+        for fused in (None, True):
+            state = {'model': first.model.state_dict(), 'optimizer': first.optimizer.state_dict()}
+            weights.append(make_solver(fused, copy.deepcopy(state)).model.weight)
+        assert torch.allclose(*weights, rtol=1e-5), (saved, weights)
+    print('resume: same steps with and without fused AdamW')
+
+
 if __name__ == '__main__':
     test_transform()
     test_targets()
     test_batched_losses()
+    test_resume_optimizer()

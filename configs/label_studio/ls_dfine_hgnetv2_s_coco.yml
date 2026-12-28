@@ -44,6 +44,7 @@ optimizer:
       weight_decay: 0.
 
   lr: 0.0002
+  fused: True  # one GPU call, and GradScaler does not have to wait for the gradients
   betas: [0.9, 0.999]
   weight_decay: 0.0001
 

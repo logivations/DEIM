@@ -8,6 +8,8 @@ in the end of the file, as python3 can suppress prints with contextlib
 import os
 import contextlib
 import copy
+import multiprocessing
+from concurrent.futures import ProcessPoolExecutor
 import numpy as np
 import torch
 
@@ -155,13 +157,24 @@ class CustomCOCOEvaluator(COCOeval_faster):
 
         return classes_f1, classes_map
 
+_scorer = None  # the evaluator of the forked scoring processes
+
+
+def _score(predictions, iou_type):
+    return _scorer.score(predictions, iou_type)
+
+
 @register()
 class CocoEvaluator(object):
-    def __init__(self, coco_gt, iou_types):
+    """num_workers > 0: score the batches in forked processes instead of in the validation loop."""
+
+    def __init__(self, coco_gt, iou_types, num_workers=0):
         assert isinstance(iou_types, (list, tuple))
         coco_gt = copy.deepcopy(coco_gt)
         self.coco_gt : COCO = coco_gt
         self.iou_types = iou_types
+        self.num_workers = num_workers
+        self._pool = None
 
         self.coco_eval = {}
         for iou_type in iou_types:
@@ -179,24 +192,41 @@ class CocoEvaluator(object):
 
 
     def update(self, predictions):
-        img_ids = list(np.unique(list(predictions.keys())))
-        self.img_ids.extend(img_ids)
+        self.img_ids.extend(np.unique(list(predictions.keys())))
 
+        if self.num_workers > 0:
+            # numpy: tensors would be passed on through shared memory files
+            predictions = {i: {k: v.cpu().numpy() for k, v in p.items()} for i, p in predictions.items()}
+            if self._pool is None:
+                global _scorer
+                _scorer = self
+                self._pool = ProcessPoolExecutor(self.num_workers, mp_context=multiprocessing.get_context('fork'))
         for iou_type in self.iou_types:
-            results = self.prepare(predictions, iou_type)
-            coco_eval = self.coco_eval[iou_type]
+            if self._pool is not None:
+                self.eval_imgs[iou_type].append(self._pool.submit(_score, predictions, iou_type))
+            else:
+                self.eval_imgs[iou_type].append(self.score(predictions, iou_type))
 
-            # suppress pycocotools prints
-            with open(os.devnull, 'w') as devnull:
-                with contextlib.redirect_stdout(devnull):
-                    coco_dt = self.coco_gt.loadRes(results) if results else COCO()
-                    coco_eval.cocoDt = coco_dt
-                    coco_eval.params.imgIds = list(img_ids)
-                    coco_eval.evaluate()
+    def score(self, predictions, iou_type):
+        predictions = {i: {k: torch.as_tensor(v) for k, v in p.items()} for i, p in predictions.items()}
+        results = self.prepare(predictions, iou_type)
+        coco_eval = self.coco_eval[iou_type]
 
-            self.eval_imgs[iou_type].append(np.array(coco_eval._evalImgs_cpp).reshape(len(coco_eval.params.catIds), len(coco_eval.params.areaRng), len(coco_eval.params.imgIds)))
+        # suppress pycocotools prints
+        with open(os.devnull, 'w') as devnull:
+            with contextlib.redirect_stdout(devnull):
+                coco_dt = self.coco_gt.loadRes(results) if results else COCO()
+                coco_eval.cocoDt = coco_dt
+                coco_eval.params.imgIds = list(np.unique(list(predictions.keys())))
+                coco_eval.evaluate()
+
+        return np.array(coco_eval._evalImgs_cpp).reshape(len(coco_eval.params.catIds), len(coco_eval.params.areaRng), len(coco_eval.params.imgIds))
 
     def synchronize_between_processes(self):
+        if self._pool is not None:
+            self.eval_imgs = {k: [f.result() for f in v] for k, v in self.eval_imgs.items()}
+            self._pool.shutdown()
+            self._pool = None
         for iou_type in self.iou_types:
             img_ids, eval_imgs = merge(self.img_ids, self.eval_imgs[iou_type])
 

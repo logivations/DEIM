@@ -44,14 +44,13 @@ val_dataloader:
     transforms:
       ops:
         - {type: Resize, size: [512, 512], }
-        - {type: ConvertPILImage, dtype: 'float32', scale: True}
+        - {type: ConvertPILImage, dtype: 'uint8', scale: False}  # scaled to [0, 1] on the GPU
   shuffle: False
   total_batch_size: 64
   pin_memory: True
-  # Validation runs once per epoch and is cheap (resize-only transforms), but
-  # 16 persistent val workers each pinned a CoW copy of the annotation index
-  # (~4 GB swap per worker observed) for the whole run. Spawning a few workers
-  # per eval costs seconds and releases ~10s of GB between evals.
-  num_workers: 4
+  # Workers live only during a validation: persistent ones would each pin a CoW
+  # copy of the annotation index (~4 GB swap per worker observed) for the whole
+  # run. 8 workers: 110 s for 25k images (4 workers: 145 s).
+  num_workers: 8
   persistent_workers: False
   prefetch_factor: 2
