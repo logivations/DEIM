@@ -49,59 +49,14 @@ class HungarianMatcher(nn.Module):
 
         assert self.cost_class != 0 or self.cost_bbox != 0 or self.cost_giou != 0, "all costs cant be 0"
 
-    def _cost(self, outputs, targets):
-        bs, num_queries = outputs["pred_logits"].shape[:2]
-
-        # We flatten to compute the cost matrices in a batch
-        if self.use_focal_loss:
-            out_prob = F.sigmoid(outputs["pred_logits"].flatten(0, 1))
-        else:
-            out_prob = outputs["pred_logits"].flatten(0, 1).softmax(-1)  # [batch_size * num_queries, num_classes]
-
-        out_bbox = outputs["pred_boxes"].flatten(0, 1)  # [batch_size * num_queries, 4]
-
-        # Also concat the target labels and boxes
-        tgt_ids = torch.cat([v["labels"] for v in targets])
-        tgt_bbox = torch.cat([v["boxes"] for v in targets])
-
-        # Compute the classification cost. Contrary to the loss, we don't use the NLL,
-        # but approximate it in 1 - proba[target class].
-        # The 1 is a constant that doesn't change the matching, it can be ommitted.
-        if self.use_focal_loss:
-            out_prob = out_prob[:, tgt_ids]
-            neg_cost_class = (1 - self.alpha) * (out_prob ** self.gamma) * (-(1 - out_prob + 1e-8).log())
-            pos_cost_class = self.alpha * ((1 - out_prob) ** self.gamma) * (-(out_prob + 1e-8).log())
-            cost_class = pos_cost_class - neg_cost_class
-        else:
-            cost_class = -out_prob[:, tgt_ids]
-
-        # Compute the L1 cost between boxes
-        cost_bbox = torch.cdist(out_bbox, tgt_bbox, p=1)
-
-        # Compute the giou cost betwen boxes
-        cost_giou = -generalized_box_iou(box_cxcywh_to_xyxy(out_bbox), box_cxcywh_to_xyxy(tgt_bbox))
-
-        # Final cost matrix 3 * self.cost_bbox + 2 * self.cost_class + self.cost_giou
-        C = self.cost_bbox * cost_bbox + self.cost_class * cost_class + self.cost_giou * cost_giou
-        return C.view(bs, num_queries, -1)
-
-    @staticmethod
-    def _assign(C, sizes):
-        pairs = [linear_sum_assignment(c[i]) for i, c in enumerate(C.split(sizes, -1))]
-        return pairs, [(torch.as_tensor(i, dtype=torch.int64), torch.as_tensor(j, dtype=torch.int64)) for i, j in pairs]
-
     @torch.no_grad()
-    def forward_many(self, outputs_list, targets):
-        """Same result as forward() for every element of outputs_list.
+    def match_layers(self, outputs_list, targets):
+        """Same matching as forward() for every element of outputs_list, as numpy arrays (focal loss only).
 
         All layers are computed in one batch, each image only against its own targets, and
         copied to the CPU once: every copy makes the CPU wait for the GPU.
         """
         sizes = [len(v["boxes"]) for v in targets]
-        shapes = {(o["pred_logits"].shape, o["pred_logits"].dtype, o["pred_boxes"].dtype) for o in outputs_list}
-        if len(shapes) > 1 or not self.use_focal_loss or max(sizes) == 0:
-            return [self.forward(o, targets)["indices"] for o in outputs_list]
-
         logits = torch.stack([o["pred_logits"] for o in outputs_list])  # [layers, bs, queries, classes]
         boxes = torch.stack([o["pred_boxes"] for o in outputs_list])
         layers, bs, num_queries = logits.shape[:3]
@@ -121,12 +76,7 @@ class HungarianMatcher(nn.Module):
         valid = (xyxy[..., 2:] >= xyxy[..., :2]).all() & (tgt_xyxy[..., 2:] >= tgt_xyxy[..., :2]).all()
         C = torch.nan_to_num(C, nan=1.0).cpu()
         assert valid, 'Invalid or NaN boxes in the predictions or targets'
-        return [self._assign_padded(c, sizes) for c in C.unbind(0)]
-
-    @staticmethod
-    def _assign_padded(C, sizes):
-        pairs = [linear_sum_assignment(c[:, :n]) for c, n in zip(C.numpy(), sizes)]
-        return [(torch.as_tensor(i, dtype=torch.int64), torch.as_tensor(j, dtype=torch.int64)) for i, j in pairs]
+        return [[linear_sum_assignment(c[:, :n]) for c, n in zip(layer, sizes)] for layer in C.numpy()]
 
     @torch.no_grad()
     def forward(self, outputs: Dict[str, torch.Tensor], targets, return_topk=False):
@@ -150,12 +100,46 @@ class HungarianMatcher(nn.Module):
                 len(index_i) = len(index_j) = min(num_queries, num_target_boxes)
         """
         try:
-            C = self._cost(outputs, targets).cpu()
+            bs, num_queries = outputs["pred_logits"].shape[:2]
+
+            # We flatten to compute the cost matrices in a batch
+            if self.use_focal_loss:
+                out_prob = F.sigmoid(outputs["pred_logits"].flatten(0, 1))
+            else:
+                out_prob = outputs["pred_logits"].flatten(0, 1).softmax(-1)  # [batch_size * num_queries, num_classes]
+
+            out_bbox = outputs["pred_boxes"].flatten(0, 1)  # [batch_size * num_queries, 4]
+
+            # Also concat the target labels and boxes
+            tgt_ids = torch.cat([v["labels"] for v in targets])
+            tgt_bbox = torch.cat([v["boxes"] for v in targets])
+
+            # Compute the classification cost. Contrary to the loss, we don't use the NLL,
+            # but approximate it in 1 - proba[target class].
+            # The 1 is a constant that doesn't change the matching, it can be ommitted.
+            if self.use_focal_loss:
+                out_prob = out_prob[:, tgt_ids]
+                neg_cost_class = (1 - self.alpha) * (out_prob ** self.gamma) * (-(1 - out_prob + 1e-8).log())
+                pos_cost_class = self.alpha * ((1 - out_prob) ** self.gamma) * (-(out_prob + 1e-8).log())
+                cost_class = pos_cost_class - neg_cost_class
+            else:
+                cost_class = -out_prob[:, tgt_ids]
+
+            # Compute the L1 cost between boxes
+            cost_bbox = torch.cdist(out_bbox, tgt_bbox, p=1)
+
+            # Compute the giou cost betwen boxes
+            cost_giou = -generalized_box_iou(box_cxcywh_to_xyxy(out_bbox), box_cxcywh_to_xyxy(tgt_bbox))
+
+            # Final cost matrix 3 * self.cost_bbox + 2 * self.cost_class + self.cost_giou
+            C = self.cost_bbox * cost_bbox + self.cost_class * cost_class + self.cost_giou * cost_giou
+            C = C.view(bs, num_queries, -1).cpu()
 
             sizes = [len(v["boxes"]) for v in targets]
             # FIXME，RT-DETR, different way to set NaN
             C = torch.nan_to_num(C, nan=1.0)
-            indices_pre, indices = self._assign(C, sizes)
+            indices_pre = [linear_sum_assignment(c[i]) for i, c in enumerate(C.split(sizes, -1))]
+            indices = [(torch.as_tensor(i, dtype=torch.int64), torch.as_tensor(j, dtype=torch.int64)) for i, j in indices_pre]
         except Exception as e:
             print("Exception in targets:")
             print("Targets:", targets)

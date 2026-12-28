@@ -5,6 +5,7 @@ Run in the training image, from the repository root:
 """
 import os
 import sys
+from unittest import mock
 
 import torch
 import torchvision.transforms.v2 as T
@@ -13,6 +14,9 @@ from torchvision import tv_tensors
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..'))
 from engine.data.transforms import RandomIoUCrop, SanitizeBoundingBoxes, ZoomOutIoUCropResize
+from engine.deim import deim_criterion
+from engine.deim.deim_criterion import DEIMCriterion
+from engine.deim.denoising import get_contrastive_denoising_training_group
 from engine.deim.matcher import HungarianMatcher
 from engine.deim.utils import PackedTargets, filter_suppress_source_targets, split_and_move_targets
 
@@ -58,7 +62,7 @@ def test_transform():
     print('transform without augmentation: identical')
 
 
-def test_targets_and_matcher():
+def test_targets():
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
     targets = []
     for seed in range(16):
@@ -76,15 +80,76 @@ def test_targets_and_matcher():
     for a, b in zip(split, plain):
         assert all(torch.equal(a[k], b[k]) for k in b)
 
-    matcher = HungarianMatcher({'cost_class': 2, 'cost_bbox': 5, 'cost_giou': 2}, use_focal_loss=True)
-    layers = [{'pred_logits': torch.randn(16, 300, 6, device=device),
-               'pred_boxes': torch.rand(16, 300, 4, device=device) * 0.4 + 0.1} for _ in range(5)]
-    for layer, many in zip(layers, matcher.forward_many(layers, plain)):
-        for (i, j), (k, l) in zip(matcher(layer, plain)['indices'], many):
-            assert torch.equal(i, k) and torch.equal(j, l)
-    print('target split and matcher: identical')
+    print('target split: identical')
+
+
+def make_outputs(targets, num_classes, device, bins=33, queries=300, layers=3):
+    """Random decoder outputs with the structure of DFINETransformer.forward in training mode."""
+    bs = len(targets)
+    embed = torch.nn.Embedding(num_classes + 1, 8, device=device)
+    *_, dn_meta = get_contrastive_denoising_training_group(targets, num_classes, queries, embed)
+    params = []
+
+    def rand(*shape):
+        params.append(torch.randn(*shape, device=device, requires_grad=True))
+        return params[-1]
+
+    def refined(q):
+        logits, corners = rand(layers, bs, q, num_classes), rand(layers, bs, q, 4 * bins)
+        boxes, refs = rand(layers, bs, q, 4).sigmoid() * 0.4 + 0.1, torch.rand(bs, q, 4, device=device) * 0.4 + 0.1
+        return [{'pred_logits': logits[i], 'pred_boxes': boxes[i], 'pred_corners': corners[i], 'ref_points': refs,
+                 'teacher_corners': corners[-1], 'teacher_logits': logits[-1]} for i in range(layers)]
+
+    def plain(q):
+        return {'pred_logits': rand(bs, q, num_classes), 'pred_boxes': rand(bs, q, 4).sigmoid() * 0.4 + 0.1}
+
+    *aux, last = refined(queries)
+    dn_queries = dn_meta['dn_num_split'][0]
+    outputs = {k: v for k, v in last.items() if not k.startswith('teacher')}
+    outputs.update(up=torch.tensor([0.5], device=device), reg_scale=torch.tensor([4.0], device=device),
+                   aux_outputs=aux, pre_outputs=plain(queries), enc_aux_outputs=[plain(queries)],
+                   enc_meta={'class_agnostic': False}, dn_outputs=refined(dn_queries),
+                   dn_pre_outputs=plain(dn_queries), dn_meta=dn_meta)
+    return outputs, params
+
+
+def test_batched_losses():
+    """The batched path against the per-layer code of DEIMCriterion.forward."""
+    device = 'cuda' if torch.cuda.is_available() else 'cpu'
+    num_classes = 6
+    for kind in ('vfl', 'mal'):
+        matcher = HungarianMatcher({'cost_class': 2, 'cost_bbox': 5, 'cost_giou': 2}, use_focal_loss=True)
+        criterion = DEIMCriterion(
+            matcher, {f'loss_{kind}': 1, 'loss_bbox': 5, 'loss_giou': 2, 'loss_fgl': 0.15, 'loss_ddf': 1.5},
+            [kind, 'boxes', 'local'], alpha=0.75, gamma=2.0, num_classes=num_classes)
+        criterion.suppress_classes = {3: [0, 1]}
+        criterion.ignore_tags_resolved = {'pallets_annotated': [0, 3, 4]}
+        for seed in range(10):
+            torch.manual_seed(seed)
+            targets = []
+            for i in range(8):
+                n = int(torch.randint(0, 9, (1,))) if i else 3  # includes images without objects
+                targets.append({'boxes': torch.rand(n, 4) * 0.4 + 0.1, 'labels': torch.randint(0, num_classes, (n,)),
+                                'pallets_annotated': torch.tensor(i % 2)})
+            targets[0]['labels'][0] = 0
+            targets = split_and_move_targets(targets, {3}, device)
+            outputs, params = make_outputs(filter_suppress_source_targets(targets, {3})[0], num_classes, device)
+            assert deim_criterion.can_batch_losses(criterion, outputs, filter_suppress_source_targets(targets, {3})[0])
+            results = []
+            for batched in (False, True):
+                with mock.patch.object(deim_criterion, 'can_batch_losses', lambda *_: batched):
+                    losses = criterion(outputs, targets)
+                results.append((losses, torch.autograd.grad(sum(losses.values()), params, retain_graph=True)))
+            (old, old_grads), (new, new_grads) = results
+            assert old.keys() == new.keys(), old.keys() ^ new.keys()
+            for k in old:
+                assert torch.isclose(old[k], new[k], rtol=1e-5), (kind, seed, k, old[k], new[k])
+            for a, b in zip(old_grads, new_grads):
+                assert (a - b).norm() <= 1e-5 * a.norm(), (kind, seed, a.shape, (a - b).norm() / a.norm())
+    print('batched losses: values and gradients equal to the per-layer code')
 
 
 if __name__ == '__main__':
     test_transform()
-    test_targets_and_matcher()
+    test_targets()
+    test_batched_losses()

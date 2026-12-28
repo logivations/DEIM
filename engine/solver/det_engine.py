@@ -197,7 +197,7 @@ def train_one_epoch(self_lr_scheduler, lr_scheduler, model: torch.nn.Module, cri
                 loss_dict = criterion(outputs, targets, **metas)
             t_criterion = _t() - t_criterion_start
             profiling.criterion += t_criterion * sampled
-            loss = sum(loss_dict.values())
+            loss = torch.stack(list(loss_dict.values())).sum()
 
             # Backward
             t_backward_start = _t()
@@ -260,9 +260,8 @@ def train_one_epoch(self_lr_scheduler, lr_scheduler, model: torch.nn.Module, cri
 
         loss_dict_reduced = dist_utils.reduce_dict(loss_dict)
         # one GPU->CPU copy instead of one .item() per loss term
-        loss_values = torch.stack([sum(loss_dict_reduced.values()), *loss_dict_reduced.values()]).tolist()
-        loss_value = loss_values[0]
-        loss_dict_reduced = dict(zip(loss_dict_reduced, loss_values[1:]))
+        loss_dict_reduced = dict(zip(loss_dict_reduced, torch.stack(list(loss_dict_reduced.values())).tolist()))
+        loss_value = sum(loss_dict_reduced.values())
 
         if not math.isfinite(loss_value):
             print("Loss is {}, stopping training".format(loss_value))

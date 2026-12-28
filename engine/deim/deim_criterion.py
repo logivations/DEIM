@@ -16,8 +16,8 @@ import torchvision
 import copy
 
 from .dfine_utils import bbox2distance
-from .box_ops import box_cxcywh_to_xyxy, box_iou, generalized_box_iou
-from .box_ops import aligned_box_iou, aligned_box_iof, aligned_generalized_box_iou
+from .batched_losses import batched_losses, can_batch_losses
+from .box_ops import aligned_box_iof, box_cxcywh_to_xyxy, box_iou, generalized_box_iou
 from .utils import filter_suppress_source_targets
 from ..misc.dist_utils import get_world_size, is_dist_available_and_initialized
 from ..core import register
@@ -74,14 +74,14 @@ class DEIMCriterion(nn.Module):
 
         # Per-step caches for the suppress mask (see _prepare_suppress_cache)
         self._suppress_lut = None          # [max_src_id+1, num_classes] bool
-        self._suppress_src_boxes = None    # per-image xyxy source boxes
+        self._suppress_src_boxes = None    # [bs, max_src, 4] xyxy source boxes, padded with empty boxes
         self._suppress_cls_mask = None     # [bs, num_classes] bool
 
     def loss_labels_focal(self, outputs, targets, indices, num_boxes):
         assert 'pred_logits' in outputs
         src_logits = outputs['pred_logits']
         idx = self._get_src_permutation_idx(indices)
-        target_classes_o = self._gather_targets('labels', targets, indices)
+        target_classes_o = torch.cat([t["labels"][J] for t, (_, J) in zip(targets, indices)])
         target_classes = torch.full(src_logits.shape[:2], self.num_classes,
                                     dtype=torch.int64, device=src_logits.device)
         target_classes[idx] = target_classes_o
@@ -100,13 +100,14 @@ class DEIMCriterion(nn.Module):
         idx = self._get_src_permutation_idx(indices)
         if values is None:
             src_boxes = outputs['pred_boxes'][idx]
-            target_boxes = self._gather_targets('boxes', targets, indices)
-            ious = aligned_box_iou(box_cxcywh_to_xyxy(src_boxes), box_cxcywh_to_xyxy(target_boxes)).detach()
+            target_boxes = torch.cat([t['boxes'][i] for t, (_, i) in zip(targets, indices)], dim=0)
+            ious, _ = box_iou(box_cxcywh_to_xyxy(src_boxes), box_cxcywh_to_xyxy(target_boxes))
+            ious = torch.diag(ious).detach()
         else:
             ious = values
 
         src_logits = outputs['pred_logits']
-        target_classes_o = self._gather_targets('labels', targets, indices)
+        target_classes_o = torch.cat([t["labels"][J] for t, (_, J) in zip(targets, indices)])
         target_classes = torch.full(src_logits.shape[:2], self.num_classes,
                                     dtype=torch.int64, device=src_logits.device)
         target_classes[idx] = target_classes_o
@@ -132,13 +133,14 @@ class DEIMCriterion(nn.Module):
         idx = self._get_src_permutation_idx(indices)
         if values is None:
             src_boxes = outputs['pred_boxes'][idx]
-            target_boxes = self._gather_targets('boxes', targets, indices)
-            ious = aligned_box_iou(box_cxcywh_to_xyxy(src_boxes), box_cxcywh_to_xyxy(target_boxes)).detach()
+            target_boxes = torch.cat([t['boxes'][i] for t, (_, i) in zip(targets, indices)], dim=0)
+            ious, _ = box_iou(box_cxcywh_to_xyxy(src_boxes), box_cxcywh_to_xyxy(target_boxes))
+            ious = torch.diag(ious).detach()
         else:
             ious = values
 
         src_logits = outputs['pred_logits']
-        target_classes_o = self._gather_targets('labels', targets, indices)
+        target_classes_o = torch.cat([t["labels"][J] for t, (_, J) in zip(targets, indices)])
         target_classes = torch.full(src_logits.shape[:2], self.num_classes,
                                     dtype=torch.int64, device=src_logits.device)
         target_classes[idx] = target_classes_o
@@ -172,12 +174,13 @@ class DEIMCriterion(nn.Module):
         assert 'pred_boxes' in outputs
         idx = self._get_src_permutation_idx(indices)
         src_boxes = outputs['pred_boxes'][idx]
-        target_boxes = self._gather_targets('boxes', targets, indices)
+        target_boxes = torch.cat([t['boxes'][i] for t, (_, i) in zip(targets, indices)], dim=0)
         losses = {}
         loss_bbox = F.l1_loss(src_boxes, target_boxes, reduction='none')
         losses['loss_bbox'] = loss_bbox.sum() / num_boxes
 
-        loss_giou = 1 - aligned_generalized_box_iou(box_cxcywh_to_xyxy(src_boxes), box_cxcywh_to_xyxy(target_boxes))
+        loss_giou = 1 - torch.diag(generalized_box_iou(\
+            box_cxcywh_to_xyxy(src_boxes), box_cxcywh_to_xyxy(target_boxes)))
         loss_giou = loss_giou if boxes_weight is None else loss_giou * boxes_weight
         losses['loss_giou'] = loss_giou.sum() / num_boxes
 
@@ -190,7 +193,7 @@ class DEIMCriterion(nn.Module):
         losses = {}
         if 'pred_corners' in outputs:
             idx = self._get_src_permutation_idx(indices)
-            target_boxes = self._gather_targets('boxes', targets, indices)
+            target_boxes = torch.cat([t['boxes'][i] for t, (_, i) in zip(targets, indices)], dim=0)
 
             pred_corners = outputs['pred_corners'][idx].reshape(-1, (self.reg_max+1))
             ref_points = outputs['ref_points'][idx].detach()
@@ -204,7 +207,8 @@ class DEIMCriterion(nn.Module):
 
             target_corners, weight_right, weight_left = self.fgl_targets_dn if 'is_dn' in outputs else self.fgl_targets
 
-            ious = aligned_box_iou(box_cxcywh_to_xyxy(outputs['pred_boxes'][idx]), box_cxcywh_to_xyxy(target_boxes))
+            ious = torch.diag(box_iou(\
+                        box_cxcywh_to_xyxy(outputs['pred_boxes'][idx]), box_cxcywh_to_xyxy(target_boxes))[0])
             weight_targets = ious.unsqueeze(-1).repeat(1, 1, 4).reshape(-1).detach()
 
             losses['loss_fgl'] = self.unimodal_distribution_focal_loss(
@@ -213,8 +217,7 @@ class DEIMCriterion(nn.Module):
             if 'teacher_corners' in outputs:
                 pred_corners = outputs['pred_corners'].reshape(-1, (self.reg_max+1))
                 target_corners = outputs['teacher_corners'].reshape(-1, (self.reg_max+1))
-                # The last layer is its own teacher. Comparing the memory instead of the values avoids a sync
-                if outputs['pred_corners'].data_ptr() != outputs['teacher_corners'].data_ptr():
+                if not torch.equal(pred_corners, target_corners):
                     weight_targets_local = outputs['teacher_logits'].sigmoid().max(dim=-1)[0]
 
                     mask = torch.zeros_like(weight_targets_local, dtype=torch.bool)
@@ -229,50 +232,17 @@ class DEIMCriterion(nn.Module):
                     if 'is_dn' not in outputs:
                         batch_scale = 8 / outputs['pred_boxes'].shape[0]  # Avoid the influence of batch size per GPU
                         self.num_pos, self.num_neg = (mask.sum() * batch_scale) ** 0.5, ((~mask).sum() * batch_scale) ** 0.5
-                    loss_match_local = loss_match_local.float()  # a sum can overflow in half precision
-                    loss_match_local1 = (loss_match_local * mask).sum() / mask.sum().clamp(min=1)
-                    loss_match_local2 = (loss_match_local * ~mask).sum() / (~mask).sum().clamp(min=1)
+                    loss_match_local1 = loss_match_local[mask].mean() if mask.any() else 0
+                    loss_match_local2 = loss_match_local[~mask].mean() if (~mask).any() else 0
                     losses['loss_ddf'] = (loss_match_local1 * self.num_pos + loss_match_local2 * self.num_neg) / (self.num_pos + self.num_neg)
 
         return losses
 
-    @staticmethod
-    def _mean_over_ranks(count, device):
-        if get_world_size() > 1:
-            count = torch.as_tensor([count], dtype=torch.float, device=device)
-            torch.distributed.all_reduce(count)
-            count = count.item() / get_world_size()
-        return max(float(count), 1.0)
-
     def _get_src_permutation_idx(self, indices):
-        # permute predictions following indices (built once per matching result, on the GPU)
-        return self._index_cache(indices)[:2]
-
-    def _index_cache(self, indices):
-        entry = self._idx_cache.get(id(indices))
-        if entry is None:
-            sizes = [len(src) for src, _ in indices]
-            batch_idx = torch.repeat_interleave(torch.arange(len(sizes)), torch.tensor(sizes))
-            src = torch.cat([src for src, _ in indices])
-            tgt = torch.cat([tgt for _, tgt in indices])
-            offsets = torch.repeat_interleave(torch.tensor(self._tgt_offsets), torch.tensor(sizes))
-            dev = self._idx_device
-            if src.device.type == 'cpu':
-                packed = torch.stack([batch_idx, src, tgt + offsets]).to(dev, non_blocking=True)
-                entry = (packed[0], packed[1], packed[2], indices)
-            else:
-                bo = torch.stack([batch_idx, offsets]).to(dev, non_blocking=True)
-                entry = (bo[0], src, tgt + bo[1], indices)
-            self._idx_cache[id(indices)] = entry  # keeps `indices` alive, so the id stays unique
-        return entry
-
-    def _gather_targets(self, key, targets, indices):
-        # enc branch may pass class-agnostic targets: cache per target list
-        all_t = self._tgt_cat.get((id(targets), key))
-        if all_t is None:
-            all_t = torch.cat([t[key] for t in targets])
-            self._tgt_cat[(id(targets), key)] = all_t
-        return all_t[self._index_cache(indices)[2]]
+        # permute predictions following indices
+        batch_idx = torch.cat([torch.full_like(src, i) for i, (src, _) in enumerate(indices)])
+        src_idx = torch.cat([src for (src, _) in indices])
+        return batch_idx, src_idx
 
     def _get_tgt_permutation_idx(self, indices):
         # permute targets following indices
@@ -415,12 +385,13 @@ class DEIMCriterion(nn.Module):
         matched = torch.zeros(bs, num_queries, dtype=torch.bool, device=device)
         matched[self._get_src_permutation_idx(indices)] = True
 
-        # Unmatched queries overlapping ANY suppress-source box (IoF > 0.5)
-        pred_boxes = box_cxcywh_to_xyxy(outputs['pred_boxes'])
-        iof = aligned_box_iof(pred_boxes[:, :, None], self._suppress_src_boxes[:, None])
-        overlapping = ~matched & (iof.amax(dim=2) > 0.5)
+        return self._suppress_mask(outputs['pred_boxes'], matched)
 
-        return overlapping.unsqueeze(-1) & cls_mask.unsqueeze(1)
+    def _suppress_mask(self, pred_boxes, matched):
+        """[..., bs, num_queries, num_classes] from boxes [..., bs, num_queries, 4] and matched [..., bs, num_queries]"""
+        iof = aligned_box_iof(box_cxcywh_to_xyxy(pred_boxes)[..., None, :], self._suppress_src_boxes[:, None])
+        overlapping = ~matched & (iof.amax(dim=-1) > 0.5)
+        return overlapping.unsqueeze(-1) & self._suppress_cls_mask.unsqueeze(1)
 
     def _get_ignore_tag_mask(self, targets):
         """Build [bs, num_classes] mask — True = suppress FP loss for this class/image.
@@ -471,22 +442,18 @@ class DEIMCriterion(nn.Module):
         # Split targets: suppress-source classes excluded from matching/loss
         suppress_source_ids = set(self.suppress_classes.keys()) if self.suppress_classes else set()
         filtered_targets, suppress_source_targets = filter_suppress_source_targets(targets, suppress_source_ids)
+
+        if can_batch_losses(self, outputs, filtered_targets):
+            # All decoder layers at once. Same losses as the per-layer code below, with far fewer GPU calls
+            self._clear_cache()
+            self._ignore_tag_mask = self._get_ignore_tag_mask(targets)  # original targets, not filtered
+            self._prepare_suppress_cache(suppress_source_targets)
+            return batched_losses(self, outputs, filtered_targets)
+
         outputs_without_aux = {k: v for k, v in outputs.items() if 'aux' not in k}
 
-        self._idx_cache, self._tgt_cat = {}, {}
-        self._idx_device = outputs['pred_logits'].device
-        self._tgt_offsets = [0]
-        for t in filtered_targets[:-1]:
-            self._tgt_offsets.append(self._tgt_offsets[-1] + len(t['labels']))
-
         # Retrieve the matching between the outputs of the last layer and the targets
-        if 'aux_outputs' in outputs:
-            aux_outputs_list = outputs['aux_outputs'] + ([outputs['pre_outputs']] if 'pre_outputs' in outputs else [])
-            layers = [outputs_without_aux] + aux_outputs_list + outputs['enc_aux_outputs']
-            matched = iter(self.matcher.forward_many(layers, filtered_targets))
-        else:
-            matched = iter([self.matcher(outputs_without_aux, filtered_targets)['indices']])
-        indices = next(matched)
+        indices = self.matcher(outputs_without_aux, filtered_targets)['indices']
         self._clear_cache()
         self._suppress_source_targets = suppress_source_targets  # restore after _clear_cache
         self._ignore_tag_mask = self._get_ignore_tag_mask(targets)  # original targets, not filtered
@@ -494,19 +461,35 @@ class DEIMCriterion(nn.Module):
 
         # Get the matching union set across all decoder layers.
         if 'aux_outputs' in outputs:
-            cached_indices = [next(matched) for _ in aux_outputs_list]
-            cached_indices_enc = [next(matched) for _ in outputs['enc_aux_outputs']]
-            indices_go = self._get_go_indices(indices, cached_indices + cached_indices_enc)
+            indices_aux_list, cached_indices, cached_indices_enc = [], [], []
+            aux_outputs_list = outputs['aux_outputs']
+            if 'pre_outputs' in outputs:
+                aux_outputs_list = outputs['aux_outputs'] + [outputs['pre_outputs']]
+            for i, aux_outputs in enumerate(aux_outputs_list):
+                indices_aux = self.matcher(aux_outputs, filtered_targets)['indices']
+                cached_indices.append(indices_aux)
+                indices_aux_list.append(indices_aux)
+            for i, aux_outputs in enumerate(outputs['enc_aux_outputs']):
+                indices_enc = self.matcher(aux_outputs, filtered_targets)['indices']
+                cached_indices_enc.append(indices_enc)
+                indices_aux_list.append(indices_enc)
+            indices_go = self._get_go_indices(indices, indices_aux_list)
 
             num_boxes_go = sum(len(x[0]) for x in indices_go)
-            num_boxes_go = self._mean_over_ranks(num_boxes_go, outputs['pred_logits'].device)
+            num_boxes_go = torch.as_tensor([num_boxes_go], dtype=torch.float, device=next(iter(outputs.values())).device)
+            if is_dist_available_and_initialized():
+                torch.distributed.all_reduce(num_boxes_go)
+            num_boxes_go = torch.clamp(num_boxes_go / get_world_size(), min=1).item()
         else:
             assert 'aux_outputs' in outputs, ''
 
         # Compute the average number of target boxes accross all nodes, for normalization purposes
         # Only count non-suppress-source targets
         num_boxes = sum(len(t["labels"]) for t in filtered_targets)
-        num_boxes = self._mean_over_ranks(num_boxes, outputs['pred_logits'].device)
+        num_boxes = torch.as_tensor([num_boxes], dtype=torch.float, device=next(iter(outputs.values())).device)
+        if is_dist_available_and_initialized():
+            torch.distributed.all_reduce(num_boxes)
+        num_boxes = torch.clamp(num_boxes / get_world_size(), min=1).item()
 
         # Compute all the requested losses, main loss
         losses = {}
@@ -616,7 +599,7 @@ class DEIMCriterion(nn.Module):
             return {}
 
         src_boxes = outputs['pred_boxes'][self._get_src_permutation_idx(indices)]
-        target_boxes = self._gather_targets('boxes', targets, indices)
+        target_boxes = torch.cat([t['boxes'][j] for t, (_, j) in zip(targets, indices)], dim=0)
 
         if self.boxes_weight_format == 'iou':
             iou, _ = box_iou(box_cxcywh_to_xyxy(src_boxes.detach()), box_cxcywh_to_xyxy(target_boxes))
@@ -642,16 +625,18 @@ class DEIMCriterion(nn.Module):
         """
         dn_positive_idx, dn_num_group = dn_meta["dn_positive_idx"], dn_meta["dn_num_group"]
         num_gts = [len(t['labels']) for t in targets]
+        device = dn_positive_idx[0].device
 
         dn_match_indices = []
         for i, num_gt in enumerate(num_gts):
             if num_gt > 0:
-                gt_idx = torch.arange(num_gt, dtype=torch.int64)
+                gt_idx = torch.arange(num_gt, dtype=torch.int64, device=device)
                 gt_idx = gt_idx.tile(dn_num_group)
                 assert len(dn_positive_idx[i]) == len(gt_idx)
                 dn_match_indices.append((dn_positive_idx[i], gt_idx))
             else:
-                dn_match_indices.append((torch.zeros(0, dtype=torch.int64), torch.zeros(0, dtype=torch.int64)))
+                dn_match_indices.append((torch.zeros(0, dtype=torch.int64, device=device), \
+                    torch.zeros(0, dtype=torch.int64,  device=device)))
 
         return dn_match_indices
 
