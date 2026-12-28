@@ -79,6 +79,7 @@ class BaseConfig(object):
         self.allow_tf32 :bool = True
         self.cudnn_benchmark :bool = True
         self.checkpoint_freq :int = 1
+        self.val_freq :int = 1
         self.output_dir :str = None
         self.summary_dir :str = None
         self.device : str = ''

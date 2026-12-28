@@ -150,6 +150,10 @@ class BaseSolver(object):
         for k, v in self.__dict__.items():
             if hasattr(v, 'load_state_dict') and k in state:
                 v = dist_utils.de_parallel(v)
+                if k == 'optimizer':
+                    # Keep `fused` as configured: GradScaler relies on the value the optimizer was created with
+                    for saved, group in zip(state[k]['param_groups'], v.param_groups):
+                        saved['fused'] = group.get('fused')
                 v.load_state_dict(state[k])
                 print(f'Load {k}.state_dict')
 

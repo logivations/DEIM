@@ -146,14 +146,20 @@ class DetSolver(BaseSolver):
             self.last_epoch += 1
 
             module = self.ema.module if self.ema else self.model
-            test_stats, coco_evaluator = evaluate(
-                module,
-                self.criterion,
-                self.postprocessor,
-                self.val_dataloader,
-                self.evaluator,
-                self.device
-            )
+            # Validate every val_freq-th epoch, but always the last stage-1 epoch (stage 2 starts from
+            # the best stage-1 model) and every stage-2 epoch (they decide the final model)
+            stop_epoch = self.train_dataloader.collate_fn.stop_epoch
+            if epoch % args.val_freq == 0 or epoch + 1 >= min(stop_epoch, args.epoches):
+                test_stats, coco_evaluator = evaluate(
+                    module,
+                    self.criterion,
+                    self.postprocessor,
+                    self.val_dataloader,
+                    self.evaluator,
+                    self.device
+                )
+            else:
+                test_stats, coco_evaluator = {}, None
 
             # TODO
             metrics_correct_name = ["mAP", "mAP@0.5", "mAP@0.75", "mAP_s", "mAP_m", "mAP_l",

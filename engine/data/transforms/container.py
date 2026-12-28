@@ -85,6 +85,11 @@ class Compose(T.Compose):
         }
         return forwards[name]
 
+    @staticmethod
+    def _without_aug(transform, sample):
+        """Skip a switched-off transform; combined ones still have to do their resize."""
+        return transform.forward_no_aug(sample) if hasattr(transform, 'forward_no_aug') else sample
+
     def default_forward(self, *inputs: Any) -> Any:
         sample = inputs if len(inputs) > 1 else inputs[0]
         for transform in self.transforms:
@@ -106,22 +111,22 @@ class Compose(T.Compose):
             for transform in self.transforms:
                 # TODO print the transform to get the order
                 if (type(transform).__name__ in policy_ops and cur_epoch < policy_epoch[0]):   # first stage: NoAug
-                    pass
+                    sample = self._without_aug(transform, sample)
                 elif (type(transform).__name__ in policy_ops and cur_epoch >= policy_epoch[-1]):    # last stage: NoAug
-                    pass
+                    sample = self._without_aug(transform, sample)
                 else:
                     # Using Mosaic for [policy_epoch[0], policy_epoch[1]] with probability
                     if (type(transform).__name__ == 'Mosaic' and not with_mosaic):
                         pass
                     # Mosaic and Zoomout/IoUCrop can not be co-existed in the same sample
-                    elif (type(transform).__name__ == 'RandomZoomOut' or type(transform).__name__ == 'RandomIoUCrop') and with_mosaic:
-                        pass
+                    elif type(transform).__name__ in ('RandomZoomOut', 'RandomIoUCrop', 'ZoomOutIoUCropResize') and with_mosaic:
+                        sample = self._without_aug(transform, sample)
                     else:
                         sample = transform(sample)
         else:   # the default data scheduler
             for transform in self.transforms:
                 if type(transform).__name__ in policy_ops and cur_epoch >= policy_epoch:
-                    pass
+                    sample = self._without_aug(transform, sample)
                 else:
                     try:
                         sample = transform(sample)
@@ -144,7 +149,7 @@ class Compose(T.Compose):
 
         for transform in self.transforms:
             if type(transform).__name__ in policy_ops and self.global_samples >= policy_sample:
-                pass
+                sample = self._without_aug(transform, sample)
             else:
                 sample = transform(sample)
 

@@ -10,12 +10,14 @@ import torch
 import torch.nn as nn
 import torch.distributed
 import torch.nn.functional as F
+from torch.nn.utils.rnn import pad_sequence
 import torchvision
 
 import copy
 
 from .dfine_utils import bbox2distance
-from .box_ops import box_cxcywh_to_xyxy, box_iou, box_iof, generalized_box_iou
+from .batched_losses import batched_losses, can_batch_losses
+from .box_ops import aligned_box_iof, box_cxcywh_to_xyxy, box_iou, generalized_box_iou
 from .utils import filter_suppress_source_targets
 from ..misc.dist_utils import get_world_size, is_dist_available_and_initialized
 from ..core import register
@@ -72,7 +74,7 @@ class DEIMCriterion(nn.Module):
 
         # Per-step caches for the suppress mask (see _prepare_suppress_cache)
         self._suppress_lut = None          # [max_src_id+1, num_classes] bool
-        self._suppress_src_boxes = None    # per-image xyxy source boxes
+        self._suppress_src_boxes = None    # [bs, max_src, 4] xyxy source boxes, padded with empty boxes
         self._suppress_cls_mask = None     # [bs, num_classes] bool
 
     def loss_labels_focal(self, outputs, targets, indices, num_boxes):
@@ -357,17 +359,14 @@ class DEIMCriterion(nn.Module):
                     lut[src_id, valid] = True
             self._suppress_lut = lut
 
-        boxes, cls_rows = [], []
-        empty_row = torch.zeros(self.num_classes, dtype=torch.bool, device=device)
-        for st in suppress_source_targets:
-            if st['boxes'].shape[0] == 0:
-                boxes.append(st['boxes'])
-                cls_rows.append(empty_row)
-            else:
-                boxes.append(box_cxcywh_to_xyxy(st['boxes']))
-                cls_rows.append(self._suppress_lut[st['labels']].any(dim=0))
-        self._suppress_src_boxes = boxes
-        self._suppress_cls_mask = torch.stack(cls_rows)  # [bs, num_classes]
+        if max(len(st['boxes']) for st in suppress_source_targets) == 0:
+            return
+        # Padded with empty boxes, which no prediction can overlap: one batch instead of a loop over images
+        self._suppress_src_boxes = box_cxcywh_to_xyxy(
+            pad_sequence([st['boxes'] for st in suppress_source_targets], batch_first=True))  # [bs, max_src, 4]
+        labels = pad_sequence([st['labels'] for st in suppress_source_targets], batch_first=True, padding_value=-1)
+        rows = self._suppress_lut[labels.clamp(min=0)] & (labels >= 0).unsqueeze(-1)
+        self._suppress_cls_mask = rows.any(dim=1)  # [bs, num_classes]
 
     def _get_suppress_mask(self, outputs, suppress_source_targets, indices):
         """Mask [bs, num_queries, num_classes] — suppress FP cls loss for unmatched
@@ -378,7 +377,7 @@ class DEIMCriterion(nn.Module):
 
         cls_mask = self._suppress_cls_mask
         if cls_mask is None or cls_mask.shape[-1] != num_classes:
-            # Class count of this head differs from the full one (class-agnostic
+            # No source boxes in this batch, or: class count of this head differs from the full one (class-agnostic
             # encoder branch) — no suppression, matching the old behavior.
             return torch.zeros(bs, num_queries, num_classes, dtype=torch.bool, device=device)
 
@@ -386,18 +385,13 @@ class DEIMCriterion(nn.Module):
         matched = torch.zeros(bs, num_queries, dtype=torch.bool, device=device)
         matched[self._get_src_permutation_idx(indices)] = True
 
-        # Unmatched queries overlapping ANY suppress-source box (IoF > 0.5).
-        # The per-image loop stays (ragged source-box counts) but contains no
-        # `.item()`/`.any()` early-outs, so nothing forces a GPU sync.
-        overlapping = torch.zeros(bs, num_queries, dtype=torch.bool, device=device)
-        for i, source_boxes in enumerate(self._suppress_src_boxes):
-            if source_boxes.shape[0] == 0:
-                continue
-            pred_boxes = box_cxcywh_to_xyxy(outputs['pred_boxes'][i])
-            iof_matrix = box_iof(pred_boxes, source_boxes)
-            overlapping[i] = (~matched[i]) & (iof_matrix.max(dim=1)[0] > 0.5)
+        return self._suppress_mask(outputs['pred_boxes'], matched)
 
-        return overlapping.unsqueeze(-1) & cls_mask.unsqueeze(1)
+    def _suppress_mask(self, pred_boxes, matched):
+        """[..., bs, num_queries, num_classes] from boxes [..., bs, num_queries, 4] and matched [..., bs, num_queries]"""
+        iof = aligned_box_iof(box_cxcywh_to_xyxy(pred_boxes)[..., None, :], self._suppress_src_boxes[:, None])
+        overlapping = ~matched & (iof.amax(dim=-1) > 0.5)
+        return overlapping.unsqueeze(-1) & self._suppress_cls_mask.unsqueeze(1)
 
     def _get_ignore_tag_mask(self, targets):
         """Build [bs, num_classes] mask — True = suppress FP loss for this class/image.
@@ -448,6 +442,14 @@ class DEIMCriterion(nn.Module):
         # Split targets: suppress-source classes excluded from matching/loss
         suppress_source_ids = set(self.suppress_classes.keys()) if self.suppress_classes else set()
         filtered_targets, suppress_source_targets = filter_suppress_source_targets(targets, suppress_source_ids)
+
+        if can_batch_losses(self, outputs, filtered_targets):
+            # All decoder layers at once. Same losses as the per-layer code below, with far fewer GPU calls
+            self._clear_cache()
+            self._ignore_tag_mask = self._get_ignore_tag_mask(targets)  # original targets, not filtered
+            self._prepare_suppress_cache(suppress_source_targets)
+            return batched_losses(self, outputs, filtered_targets)
+
         outputs_without_aux = {k: v for k, v in outputs.items() if 'aux' not in k}
 
         # Retrieve the matching between the outputs of the last layer and the targets
@@ -623,7 +625,7 @@ class DEIMCriterion(nn.Module):
         """
         dn_positive_idx, dn_num_group = dn_meta["dn_positive_idx"], dn_meta["dn_num_group"]
         num_gts = [len(t['labels']) for t in targets]
-        device = targets[0]['labels'].device
+        device = dn_positive_idx[0].device
 
         dn_match_indices = []
         for i, num_gt in enumerate(num_gts):

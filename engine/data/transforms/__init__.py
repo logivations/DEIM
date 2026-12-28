@@ -9,6 +9,7 @@ from ._transforms import (
     RandomPhotometricDistort,
     RandomZoomOut,
     RandomIoUCrop,
+    ZoomOutIoUCropResize,
     RandomHorizontalFlip,
     Resize,
     PadToSize,

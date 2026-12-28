@@ -72,33 +72,17 @@ def translate_gt(gt, reg_max, reg_scale, up):
     # Calculate the weights for the interpolation
     indices = closest_left_indices.float()
 
-    weight_right = torch.zeros_like(indices)
-    weight_left = torch.zeros_like(indices)
+    # torch.where instead of boolean-mask indexing, which makes the CPU wait for the GPU
+    left = closest_left_indices.clamp(0, reg_max - 1)
+    left_diffs = torch.abs(gt - function_values[left])
+    right_diffs = torch.abs(function_values[left + 1] - gt)
 
-    valid_idx_mask = (indices >= 0) & (indices < reg_max)
-    valid_indices = indices[valid_idx_mask].long()
-
-    # Obtain distances
-    left_values = function_values[valid_indices]
-    right_values = function_values[valid_indices + 1]
-
-    left_diffs = torch.abs(gt[valid_idx_mask] - left_values)
-    right_diffs = torch.abs(right_values - gt[valid_idx_mask])
-
-    # Valid weights
-    weight_right[valid_idx_mask] = left_diffs / (left_diffs + right_diffs)
-    weight_left[valid_idx_mask] = 1.0 - weight_right[valid_idx_mask]
-
-    # Invalid weights (out of range)
-    invalid_idx_mask_neg = (indices < 0)
-    weight_right[invalid_idx_mask_neg] = 0.0
-    weight_left[invalid_idx_mask_neg] = 1.0
-    indices[invalid_idx_mask_neg] = 0.0
-
-    invalid_idx_mask_pos = (indices >= reg_max)
-    weight_right[invalid_idx_mask_pos] = 1.0
-    weight_left[invalid_idx_mask_pos] = 0.0
-    indices[invalid_idx_mask_pos] = reg_max - 0.1
+    # Out of range: all weight on the first or last bin
+    below, above = indices < 0, indices >= reg_max
+    weight_right = (left_diffs / (left_diffs + right_diffs)).to(indices.dtype)
+    weight_right = weight_right.masked_fill(below, 0.0).masked_fill(above, 1.0)
+    weight_left = 1.0 - weight_right
+    indices = indices.masked_fill(below, 0.0).masked_fill(above, reg_max - 0.1)
 
     return indices, weight_right, weight_left
 

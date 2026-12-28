@@ -3,26 +3,26 @@ train_dataloader:
   dataset:
     transforms:
       ops:  # CPU transforms (DataLoader workers)
-        - {type: RandomZoomOut, fill: 0}
-        - {type: RandomIoUCrop, p: 0.8}
+        # RandomZoomOut + RandomIoUCrop + Resize with a single resampling of the image
+        - {type: ZoomOutIoUCropResize, size: [512, 512], fill: 0, zoom_p: 0.5, crop_p: 0.8, min_size: 1}
         - {type: SanitizeBoundingBoxes, min_size: 1}
-        - {type: Resize, size: [512, 512]}
-        - {type: SanitizeBoundingBoxes, min_size: 1}
-        - {type: ConvertPILImage, dtype: 'float32', scale: True}
+        - {type: RandomHorizontalFlip, p: 0.5}  # on the 512 px image: far cheaper than on the GPU
+        # uint8 batches are 4x smaller to pass on; the train loop scales them to [0, 1] on the GPU
+        - {type: ConvertPILImage, dtype: 'uint8', scale: False}
         - {type: ConvertBoxes, fmt: 'cxcywh', normalize: True}
       gpu_ops:  # GPU transforms (Kornia) - run after .to(device) ~ -10m per epoch
         - {type: RandomPhotometricDistort, p: 0.5}
-        - {type: RandomHorizontalFlip, p: 0.5}
       policy:
         name: stop_epoch
         epoch: 72 # epoch in [71, ~) stop `ops`
-        ops: ['Mosaic', 'RandomZoomOut', 'RandomIoUCrop']
+        ops: ['Mosaic', 'ZoomOutIoUCropResize']
 
   collate_fn:
     type: BatchImageCollateFunction
     base_size: 512
     base_size_repeat: 3
     stop_epoch: 72 # epoch in [72, ~) stop `multiscales`
+    pack_targets: true  # one tensor per key and batch instead of one per image and key
     gpu_interpolate: true  # do multi-scale resize on GPU instead of CPU ~ -10m per epoch
 
   shuffle: True
@@ -44,14 +44,13 @@ val_dataloader:
     transforms:
       ops:
         - {type: Resize, size: [512, 512], }
-        - {type: ConvertPILImage, dtype: 'float32', scale: True}
+        - {type: ConvertPILImage, dtype: 'uint8', scale: False}  # scaled to [0, 1] on the GPU
   shuffle: False
   total_batch_size: 64
   pin_memory: True
-  # Validation runs once per epoch and is cheap (resize-only transforms), but
-  # 16 persistent val workers each pinned a CoW copy of the annotation index
-  # (~4 GB swap per worker observed) for the whole run. Spawning a few workers
-  # per eval costs seconds and releases ~10s of GB between evals.
-  num_workers: 4
+  # Workers live only during a validation: persistent ones would each pin a CoW
+  # copy of the annotation index (~4 GB swap per worker observed) for the whole
+  # run. 8 workers: 110 s for 25k images (4 workers: 145 s).
+  num_workers: 8
   persistent_workers: False
   prefetch_factor: 2

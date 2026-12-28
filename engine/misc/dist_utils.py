@@ -44,6 +44,15 @@ def setup_distributed(print_rank: int=0, print_method: str='builtin', seed: int=
         local_rank = LOCAL_RANK if LOCAL_RANK != -1 else 0
         torch.cuda.set_device(local_rank)
 
+        if WORLD_SIZE == 1:
+            # torchrun with one GPU: DDP, SyncBN and the reductions of MetricLogger would only add
+            # work to every step, and creating the NCCL communicator can take minutes
+            print('Single process: not init distributed mode.')
+            setup_print(True, method=print_method)
+            if seed is not None:
+                setup_seed(seed)
+            return False
+
         # torch.distributed.init_process_group(backend=backend, init_method='env://')
         torch.distributed.init_process_group(init_method='env://', device_id=torch.device(f'cuda:{local_rank}'))
         torch.distributed.barrier(device_ids=[local_rank])
