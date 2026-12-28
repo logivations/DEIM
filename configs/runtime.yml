@@ -2,9 +2,9 @@ print_freq: 100
 output_dir: './logs'
 checkpoint_freq: 12
 
-# Accurate per-stage profiling in tensorboard: inserts torch.cuda.synchronize()
-# before every stage timer in train_one_epoch. Small overhead, truthful
-# attribution. Disable per run with: -u profile_sync=False
+# Accurate per-stage profiling in tensorboard: torch.cuda.synchronize() before
+# every stage timer, on every 50th step only (syncing all steps costs ~10%).
+# Disable per run with: -u profile_sync=False
 profile_sync: True
 
 # TF32 matmul/conv on Ampere+ GPUs and cuDNN conv autotuning.

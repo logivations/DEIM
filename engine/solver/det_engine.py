@@ -25,6 +25,9 @@ from torch.cuda.amp.grad_scaler import GradScaler
 from ..optim import ModelEMA, Warmup
 from ..data import CocoEvaluator
 from ..misc import MetricLogger, SmoothedValue, dist_utils
+from ..deim.utils import split_and_move_targets
+
+PROFILE_EVERY = 50  # steps between two profiled ones, see profile_sync
 
 
 @dataclass
@@ -100,7 +103,7 @@ class ProfilingMetrics:
         pcts = self.get_percentages()
 
         print("\n" + "=" * 70)
-        print(f"[PROFILING] EPOCH {epoch} SUMMARY ({self.num_batches} batches)")
+        print(f"[PROFILING] EPOCH {epoch} SUMMARY ({self.num_batches} profiled batches)")
         print("=" * 70)
         print(f"  {'Stage':<20} {'Avg Time':>12} {'Percentage':>12}")
         print("-" * 70)
@@ -113,7 +116,6 @@ class ProfilingMetrics:
         print(f"  {'Other (EMA/LR)':<20} {avgs['other']:>10.4f}s {pcts['other']:>10.1f}%")
         print("-" * 70)
         print(f"  {'TOTAL':<20} {avgs['total']:>10.4f}s {100.0:>10.1f}%")
-        print(f"  {'Epoch Time':<20} {self.total_time:>10.2f}s")
         print("=" * 70 + "\n")
 
 
@@ -136,16 +138,19 @@ def train_one_epoch(self_lr_scheduler, lr_scheduler, model: torch.nn.Module, cri
     multiscale_cfg = kwargs.get('multiscale_cfg', None)  # NEW: GPU multi-scale interpolate
     profile_sync = kwargs.get('profile_sync', False)
 
+    # CUDA kernels are async: without a synchronize the timers measure kernel
+    # launch, not execution. Synchronizing costs ~10% of the step on fast GPUs,
+    # so with profile_sync only every PROFILE_EVERY-th step is synchronized and timed.
+    # Not the first steps of an epoch: they contain loader start-up and cudnn tuning.
+    sampled = not profile_sync
+
     def _t():
-        # CUDA kernels are async: without a synchronize the timers measure kernel
-        # launch, not execution, and GPU time gets attributed to whatever stage
-        # hits a sync point first. profile_sync=True trades a small overhead for
-        # truthful per-stage attribution.
-        if profile_sync and torch.cuda.is_available():
+        if sampled and profile_sync and torch.cuda.is_available():
             torch.cuda.synchronize()
         return time.time()
 
     cur_iters = epoch * len(data_loader)
+    suppress_source_ids = set(getattr(criterion, 'suppress_classes', None) or {})
 
     # Structured profiling metrics
     profiling = ProfilingMetrics()
@@ -153,13 +158,15 @@ def train_one_epoch(self_lr_scheduler, lr_scheduler, model: torch.nn.Module, cri
 
     for i, (samples, targets) in enumerate(metric_logger.log_every(data_loader, print_freq, header)):
         # Measure data loading time
-        t_data_load = _t() - t_load_start
-        profiling.data_load += t_data_load
+        t_data_load = time.time() - t_load_start
+        profiling.data_load += t_data_load * sampled
 
         # Time data transfer to GPU + GPU transforms + interpolate
         t_transfer_start = _t()
-        samples = samples.to(device)
-        targets = [{k: v.to(device) for k, v in t.items()} for t in targets]
+        samples = samples.to(device, non_blocking=True)
+        if samples.dtype == torch.uint8:
+            samples = samples.float().div_(255)
+        targets = split_and_move_targets(targets, suppress_source_ids, device)
 
         # Apply GPU transforms (if enabled)
         if gpu_transforms is not None:
@@ -171,7 +178,7 @@ def train_one_epoch(self_lr_scheduler, lr_scheduler, model: torch.nn.Module, cri
             samples = F.interpolate(samples, size=sz)
 
         t_data_transfer = _t() - t_transfer_start
-        profiling.data_transfer += t_data_transfer
+        profiling.data_transfer += t_data_transfer * sampled
 
         global_step = epoch * len(data_loader) + i
         metas = dict(epoch=epoch, step=i, global_step=global_step, epoch_step=len(data_loader))
@@ -182,14 +189,14 @@ def train_one_epoch(self_lr_scheduler, lr_scheduler, model: torch.nn.Module, cri
             with torch.autocast(device_type=str(device), cache_enabled=True):
                 outputs = model(samples, targets=targets)
             t_forward = _t() - t_forward_start
-            profiling.forward += t_forward
+            profiling.forward += t_forward * sampled
 
             # Criterion
             t_criterion_start = _t()
             with torch.autocast(device_type=str(device), enabled=False):
                 loss_dict = criterion(outputs, targets, **metas)
             t_criterion = _t() - t_criterion_start
-            profiling.criterion += t_criterion
+            profiling.criterion += t_criterion * sampled
             loss = sum(loss_dict.values())
 
             # Backward
@@ -199,7 +206,7 @@ def train_one_epoch(self_lr_scheduler, lr_scheduler, model: torch.nn.Module, cri
                 scaler.unscale_(optimizer)
                 torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm)
             t_backward = _t() - t_backward_start
-            profiling.backward += t_backward
+            profiling.backward += t_backward * sampled
 
             # Optimizer
             t_optimizer_start = _t()
@@ -207,20 +214,20 @@ def train_one_epoch(self_lr_scheduler, lr_scheduler, model: torch.nn.Module, cri
             scaler.update()
             optimizer.zero_grad()
             t_optimizer = _t() - t_optimizer_start
-            profiling.optimizer += t_optimizer
+            profiling.optimizer += t_optimizer * sampled
 
         else:
             # Forward pass without AMP
             t_forward_start = _t()
             outputs = model(samples, targets=targets)
             t_forward = _t() - t_forward_start
-            profiling.forward += t_forward
+            profiling.forward += t_forward * sampled
 
             # Criterion
             t_criterion_start = _t()
             loss_dict = criterion(outputs, targets, **metas)
             t_criterion = _t() - t_criterion_start
-            profiling.criterion += t_criterion
+            profiling.criterion += t_criterion * sampled
 
             loss: torch.Tensor = sum(loss_dict.values())
             optimizer.zero_grad()
@@ -231,13 +238,13 @@ def train_one_epoch(self_lr_scheduler, lr_scheduler, model: torch.nn.Module, cri
             if max_norm > 0:
                 torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm)
             t_backward = _t() - t_backward_start
-            profiling.backward += t_backward
+            profiling.backward += t_backward * sampled
 
             # Optimizer
             t_optimizer_start = _t()
             optimizer.step()
             t_optimizer = _t() - t_optimizer_start
-            profiling.optimizer += t_optimizer
+            profiling.optimizer += t_optimizer * sampled
 
         # Other overhead (EMA, LR scheduling, logging)
         t_other_start = _t()
@@ -252,7 +259,10 @@ def train_one_epoch(self_lr_scheduler, lr_scheduler, model: torch.nn.Module, cri
                 lr_warmup_scheduler.step()
 
         loss_dict_reduced = dist_utils.reduce_dict(loss_dict)
-        loss_value = sum(loss_dict_reduced.values())
+        # one GPU->CPU copy instead of one .item() per loss term
+        loss_values = torch.stack([sum(loss_dict_reduced.values()), *loss_dict_reduced.values()]).tolist()
+        loss_value = loss_values[0]
+        loss_dict_reduced = dict(zip(loss_dict_reduced, loss_values[1:]))
 
         if not math.isfinite(loss_value):
             print("Loss is {}, stopping training".format(loss_value))
@@ -263,17 +273,18 @@ def train_one_epoch(self_lr_scheduler, lr_scheduler, model: torch.nn.Module, cri
         metric_logger.update(lr=optimizer.param_groups[0]["lr"])
 
         if writer and dist_utils.is_main_process() and global_step % 10 == 0:
-            writer.add_scalar('Loss/total', loss_value.item(), global_step)
+            writer.add_scalar('Loss/total', loss_value, global_step)
             for j, pg in enumerate(optimizer.param_groups):
                 writer.add_scalar(f'Lr/pg_{j}', pg['lr'], global_step)
             for k, v in loss_dict_reduced.items():
-                writer.add_scalar(f'Loss/{k}', v.item(), global_step)
+                writer.add_scalar(f'Loss/{k}', v, global_step)
 
         t_other = _t() - t_other_start
-        profiling.other += t_other
-        profiling.num_batches += 1
+        profiling.other += t_other * sampled
+        profiling.num_batches += sampled
 
         # Reset timer for next batch data loading
+        sampled = not profile_sync or (i + 1) % PROFILE_EVERY == 10
         t_load_start = _t()
 
     # Gather stats from all processes

@@ -440,6 +440,7 @@ class DFINETransformer(nn.Module):
                  mlp_act='relu',
                  ):
         super().__init__()
+        self._anchor_cache = {}
         assert len(feat_channels) <= num_levels
         assert len(feat_strides) == len(feat_channels)
 
@@ -648,7 +649,11 @@ class DFINETransformer(nn.Module):
 
         # prepare input for decoder
         if self.training or self.eval_spatial_size is None:
-            anchors, valid_mask = self._generate_anchors(spatial_shapes, device=memory.device)
+            # Constant per input size, and multi-scale training uses only a handful of sizes
+            key = (str(spatial_shapes), memory.device)
+            if key not in self._anchor_cache:
+                self._anchor_cache[key] = self._generate_anchors(spatial_shapes, device=memory.device)
+            anchors, valid_mask = self._anchor_cache[key]
         else:
             anchors = self.anchors
             valid_mask = self.valid_mask

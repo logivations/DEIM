@@ -3,6 +3,8 @@ Copied from RT-DETR (https://github.com/lyuwenyu/RT-DETR)
 Copyright(c) 2023 lyuwenyu. All Rights Reserved.
 """
 
+import math
+
 import torch
 import torch.nn as nn
 
@@ -93,6 +95,90 @@ class RandomIoUCrop(T.RandomIoUCrop):
             return inputs if len(inputs) > 1 else inputs[0]
 
         return super().forward(*inputs)
+
+
+def _recording(transform_cls):
+    """Same transform, but remembers the parameters it sampled (None = not applied)."""
+    class Recording(transform_cls):
+        params = None
+
+        def make_params(self, flat_inputs):
+            self.params = super().make_params(flat_inputs)
+            return self.params
+
+        def check_inputs(self, flat_inputs):
+            pass  # torchvision insists on an image, the boxes know the canvas size too
+    return Recording
+
+
+@register()
+class ZoomOutIoUCropResize(nn.Module):
+    """RandomZoomOut + RandomIoUCrop + SanitizeBoundingBoxes + Resize with one pixel operation.
+
+    The separate ops pad and crop multi-megapixel canvases that Resize then shrinks to the
+    training size. Here the original transforms run on the boxes only (same random numbers,
+    same boxes); the image is resampled once, from the resulting window straight to `size`.
+    """
+    def __init__(self, size, fill=0, zoom_p=0.5, crop_p=0.8, min_size=1) -> None:
+        super().__init__()
+        self.size = size
+        self.fill = fill
+        self.zoom_out = _recording(T.RandomZoomOut)(fill=fill, p=zoom_p)
+        self.iou_crop = _recording(RandomIoUCrop)(p=crop_p)
+        self.sanitize = SanitizeBoundingBoxes(min_size=min_size)
+
+    def forward(self, *inputs: Any) -> Any:
+        return self._run(*(inputs if len(inputs) > 1 else inputs[0]), augment=True)
+
+    def forward_no_aug(self, *inputs: Any) -> Any:
+        """Resize only, used once the policy stops the augmentations."""
+        return self._run(*(inputs if len(inputs) > 1 else inputs[0]), augment=False)
+
+    def _run(self, image, target, dataset, augment):
+        if 'masks' in target or 'keypoints' in target:
+            raise NotImplementedError('ZoomOutIoUCropResize supports boxes only')
+        width, height = image.size
+        left, top, win_w, win_h = 0, 0, width, height  # window in image coordinates
+        boxes = target['boxes']
+        if augment:
+            self.zoom_out.params = self.iou_crop.params = None
+            # boxes alone in a dict: without an image, v2 would treat a plain tensor as one
+            boxes = self.zoom_out({'boxes': boxes})['boxes']
+            if self.zoom_out.params:
+                pad_l, pad_t, pad_r, pad_b = self.zoom_out.params['padding']
+                left, top = -pad_l, -pad_t
+                win_w, win_h = width + pad_l + pad_r, height + pad_t + pad_b
+            boxes = self.iou_crop({'boxes': boxes})['boxes']
+            if self.iou_crop.params:
+                crop = self.iou_crop.params
+                left, top = left + crop['left'], top + crop['top']
+                win_w, win_h = crop['width'], crop['height']
+            target = {**target, 'boxes': boxes}
+            image, target, dataset = self.sanitize(image, target, dataset)
+        target = {**target, 'boxes': F.resize(target['boxes'], self.size)}
+        return self._resample(image, left, top, win_w, win_h), target, dataset
+
+    def _resample(self, image, left, top, win_w, win_h):
+        out_h, out_w = self.size
+        sx, sy = out_w / win_w, out_h / win_h
+        # Output pixels that lie completely inside the image; the rest is padding
+        x0 = max(0, math.ceil(-left * sx - 1e-6))
+        y0 = max(0, math.ceil(-top * sy - 1e-6))
+        x1 = min(out_w, math.floor((image.width - left) * sx + 1e-6))
+        y1 = min(out_h, math.floor((image.height - top) * sy + 1e-6))
+        if x1 <= x0 or y1 <= y0:
+            return PIL.Image.new(image.mode, (out_w, out_h), self._fill(image))
+        box = (max(0, left + x0 / sx), max(0, top + y0 / sy),
+               min(image.width, left + x1 / sx), min(image.height, top + y1 / sy))
+        part = image.resize((x1 - x0, y1 - y0), PIL.Image.Resampling.BILINEAR, box=box)
+        if part.size == (out_w, out_h):
+            return part
+        output = PIL.Image.new(image.mode, (out_w, out_h), self._fill(image))
+        output.paste(part, (x0, y0))
+        return output
+
+    def _fill(self, image):
+        return tuple([self.fill] * len(image.getbands())) if isinstance(self.fill, (int, float)) else tuple(self.fill)
 
 
 @register()

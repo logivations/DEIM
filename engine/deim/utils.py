@@ -13,6 +13,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from ..data.packed_targets import PackedTargets
+
 
 def inverse_sigmoid(x: torch.Tensor, eps: float=1e-5) -> torch.Tensor:
     x = x.clip(min=0., max=1.)
@@ -35,6 +37,11 @@ def filter_suppress_source_targets(targets, suppress_source_ids):
                   for k, v in t.items()} for t in targets]
         return targets, empty
 
+    # Split done on the CPU by split_and_move_targets: nothing left to do here
+    pre = getattr(targets, 'suppress_split', None)
+    if pre is not None:
+        return pre
+
     main, sources = [], []
     ids = None
     for t in targets:
@@ -54,6 +61,22 @@ def filter_suppress_source_targets(targets, suppress_source_ids):
         main.append(mt)
         sources.append(st)
     return main, sources
+
+class TargetList(list):
+    """Targets on the GPU that carry their (main, suppress-source) split."""
+    suppress_split = None
+
+
+def split_and_move_targets(targets, suppress_source_ids, device):
+    """Boolean masks on GPU tensors sync the device: split on the CPU, then move."""
+    packed = targets if isinstance(targets, PackedTargets) else PackedTargets(targets)
+    result = TargetList(packed.to(device).unpack())
+    if suppress_source_ids:
+        labels = packed.data['labels'][0]
+        source = torch.isin(labels, torch.tensor(sorted(suppress_source_ids), dtype=labels.dtype))
+        result.suppress_split = tuple(packed.select_boxes(m).to(device).unpack() for m in (~source, source))
+    return result
+
 
 def bias_init_with_prob(prior_prob=0.01):
     """initialize conv/fc bias value according to a given probability value."""

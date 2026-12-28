@@ -217,7 +217,11 @@ class MetricLogger(object):
             # Skip, if we have only annotations without objects, original repo issue wow :D
             # if we have 4 empty images we skip denoising in get_contrastive_denoising_training_group
             # And have no grad for module.decoder.denoising_class_embed.weight
-            if max([len(o['labels']) for o in obj[1]]) == 0:
+            if hasattr(obj[1], 'num_boxes'):  # PackedTargets
+                empty = obj[1].num_boxes() == 0
+            else:
+                empty = max([len(o['labels']) for o in obj[1]]) == 0
+            if empty:
                 continue
             yield obj
             iter_time.update(time.time() - end)

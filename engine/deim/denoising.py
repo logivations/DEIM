@@ -41,12 +41,12 @@ def get_contrastive_denoising_training_group(targets,
     input_query_bbox = torch.zeros([bs, max_gt_num, 4], device=device)
     pad_gt_mask = torch.zeros([bs, max_gt_num], dtype=torch.bool, device=device)
 
-    for i in range(bs):
-        num_gt = num_gts[i]
-        if num_gt > 0:
-            input_query_class[i, :num_gt] = targets[i]['labels']
-            input_query_bbox[i, :num_gt] = targets[i]['boxes']
-            pad_gt_mask[i, :num_gt] = 1
+    # indices are built on the CPU: one copy instead of three kernels per image
+    gt_pos = torch.cat([torch.stack([torch.full((n,), i), torch.arange(n)]) for i, n in enumerate(num_gts)], dim=1)
+    gt_pos = tuple(gt_pos.to(device, non_blocking=True))
+    input_query_class[gt_pos] = torch.cat([t['labels'] for t in targets]).to(input_query_class.dtype)
+    input_query_bbox[gt_pos] = torch.cat([t['boxes'] for t in targets]).to(input_query_bbox.dtype)
+    pad_gt_mask[gt_pos] = True
     # each group has positive and negative queries.
     input_query_class = input_query_class.tile([1, 2 * num_group])
     input_query_bbox = input_query_bbox.tile([1, 2 * num_group, 1])
@@ -55,11 +55,9 @@ def get_contrastive_denoising_training_group(targets,
     negative_gt_mask = torch.zeros([bs, max_gt_num * 2, 1], device=device)
     negative_gt_mask[:, max_gt_num:] = 1
     negative_gt_mask = negative_gt_mask.tile([1, num_group, 1])
-    positive_gt_mask = 1 - negative_gt_mask
-    # contrastive denoising training positive index
-    positive_gt_mask = positive_gt_mask.squeeze(-1) * pad_gt_mask
-    dn_positive_idx = torch.nonzero(positive_gt_mask)[:, 1]
-    dn_positive_idx = torch.split(dn_positive_idx, [n * num_group for n in num_gts])
+    # contrastive denoising training positive index per image (stays on the CPU like the matcher's indices)
+    group_start = torch.arange(num_group)[:, None] * (2 * max_gt_num)
+    dn_positive_idx = [(group_start + torch.arange(n)).flatten() for n in num_gts]
     # total denoising queries
     num_denoising = int(max_gt_num * 2 * num_group)
 
@@ -79,7 +77,7 @@ def get_contrastive_denoising_training_group(targets,
         known_bbox = torch.clip(known_bbox, min=0.0, max=1.0)
         input_query_bbox = box_xyxy_to_cxcywh(known_bbox)
         # FIXME, RT-DETR do not have this 
-        input_query_bbox[input_query_bbox < 0] *= -1
+        input_query_bbox = torch.where(input_query_bbox < 0, -input_query_bbox, input_query_bbox)
         input_query_bbox_unact = inverse_sigmoid(input_query_bbox)
 
     input_query_logits = class_embed(input_query_class)
@@ -90,14 +88,8 @@ def get_contrastive_denoising_training_group(targets,
     attn_mask[num_denoising:, :num_denoising] = True
 
     # reconstruct cannot see each other
-    for i in range(num_group):
-        if i == 0:
-            attn_mask[max_gt_num * 2 * i: max_gt_num * 2 * (i + 1), max_gt_num * 2 * (i + 1): num_denoising] = True
-        if i == num_group - 1:
-            attn_mask[max_gt_num * 2 * i: max_gt_num * 2 * (i + 1), :max_gt_num * i * 2] = True
-        else:
-            attn_mask[max_gt_num * 2 * i: max_gt_num * 2 * (i + 1), max_gt_num * 2 * (i + 1): num_denoising] = True
-            attn_mask[max_gt_num * 2 * i: max_gt_num * 2 * (i + 1), :max_gt_num * 2 * i] = True
+    group = torch.arange(num_denoising, device=device) // (max_gt_num * 2)
+    attn_mask[:num_denoising, :num_denoising] = group[:, None] != group[None]
 
     dn_meta = {
         "dn_positive_idx": dn_positive_idx,

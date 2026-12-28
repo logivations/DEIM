@@ -19,6 +19,7 @@ import random
 from functools import partial
 
 from ..core import register
+from .packed_targets import PackedTargets
 torchvision.disable_beta_transforms_warning()
 from copy import deepcopy
 from PIL import Image, ImageDraw
@@ -130,6 +131,7 @@ class BatchImageCollateFunction(BaseCollateFunction):
         data_vis=False,
         vis_save='./vis_dataset/',
         gpu_interpolate=False,
+        pack_targets=False,
     ) -> None:
         super().__init__()
         self.base_size = base_size
@@ -137,6 +139,7 @@ class BatchImageCollateFunction(BaseCollateFunction):
         self.stop_epoch = stop_epoch if stop_epoch is not None else 100000000
         self.ema_restart_decay = ema_restart_decay
         self.gpu_interpolate = gpu_interpolate
+        self.pack_targets = pack_targets
         # FIXME Mixup
         self.mixup_prob, self.mixup_epochs = mixup_prob, mixup_epochs
         if self.mixup_prob > 0:
@@ -224,4 +227,6 @@ class BatchImageCollateFunction(BaseCollateFunction):
                     tg['masks'] = F.interpolate(tg['masks'], size=sz, mode='nearest')
                 raise NotImplementedError('')
 
+        if self.pack_targets:
+            targets = PackedTargets(targets)
         return images, targets

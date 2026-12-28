@@ -16,7 +16,7 @@ def apply_ls_params(args: argparse.Namespace, cfg: YAMLConfig, stg1_epochs_perc:
     cfg.yaml_cfg['eval_spatial_size'] = args.training_res
 
     for i, aug in enumerate(cfg.yaml_cfg['train_dataloader']['dataset']['transforms']['ops']):
-        if aug['type'] == 'Resize':
+        if aug['type'] in ('Resize', 'ZoomOutIoUCropResize'):
             cfg.yaml_cfg['train_dataloader']['dataset']['transforms']['ops'][i]['size'] = args.training_res
 
     cfg.yaml_cfg['train_dataloader']['collate_fn']['base_size'] = args.training_res[0]

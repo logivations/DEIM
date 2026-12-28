@@ -302,6 +302,7 @@ class HybridEncoder(nn.Module):
                  version='dfine',
                  ):
         super().__init__()
+        self._pos_embed_cache = {}
         self.in_channels = in_channels
         self.feat_strides = feat_strides
         self.hidden_dim = hidden_dim
@@ -403,8 +404,12 @@ class HybridEncoder(nn.Module):
                 # flatten [B, C, H, W] to [B, HxW, C]
                 src_flatten = proj_feats[enc_ind].flatten(2).permute(0, 2, 1)
                 if self.training or self.eval_spatial_size is None:
-                    pos_embed = self.build_2d_sincos_position_embedding(
-                        w, h, self.hidden_dim, self.pe_temperature).to(src_flatten.device)
+                    # Constant per input size, and multi-scale training uses only a handful of sizes
+                    key = (int(w), int(h), src_flatten.device)
+                    if key not in self._pos_embed_cache:
+                        self._pos_embed_cache[key] = self.build_2d_sincos_position_embedding(
+                            w, h, self.hidden_dim, self.pe_temperature).to(src_flatten.device)
+                    pos_embed = self._pos_embed_cache[key]
                 else:
                     pos_embed = getattr(self, f'pos_embed{enc_ind}', None).to(src_flatten.device)
 
