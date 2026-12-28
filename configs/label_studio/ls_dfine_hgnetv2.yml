@@ -7,6 +7,7 @@ postprocessor: PostProcessor
 use_focal_loss: True
 eval_spatial_size: [512, 512] # h w
 checkpoint_freq: 32    # save freq
+val_freq: 2    # validate every 2nd epoch until the augmentations stop, then every epoch
 
 DEIM:
   backbone: HGNetv2
